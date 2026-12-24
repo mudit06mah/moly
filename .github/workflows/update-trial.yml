@@ -1,0 +1,130 @@
+name: Update trial
+
+# Installs 0.1.4 on a clean machine and moves it to a trial build of 0.1.5: on macOS by the app's own
+# update from a local feed, on Windows with an unsigned installer. Uses no secrets.
+on:
+  push:
+    branches: [update-trial]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  OLD_RUN: '51537227067'
+  NEW_RUN: '51665224343'
+
+jobs:
+  windows-build:
+    name: Unsigned Windows installer
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+      MOLY_RELEASE_BUILD: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm ci
+      - run: npm run build
+      - run: node scripts/package-win.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-unsigned
+          path: dist/Moly-Setup-*.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  mac:
+    name: macOS · ${{ matrix.scenario }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scenario: restart, tests: '@restart' }
+          - { scenario: later-look-back, tests: '@later|@look|@back' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm ci --ignore-scripts
+      - name: Download both versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$OLD_RUN" -R "$GITHUB_REPOSITORY" -n macos -D trial-old
+          gh run download "$NEW_RUN" -R "$GITHUB_REPOSITORY" -n macos -D trial-feed
+          node update-trial/mac-feed.mjs trial-feed
+          ls -l trial-old trial-feed
+      - name: Install the old version
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/moly" trial-old/*.dmg
+          ditto "$RUNNER_TEMP/moly/Moly.app" /Applications/Moly.app
+          hdiutil detach "$RUNNER_TEMP/moly"
+      # The copy the update opens by itself gets the user's environment, not this job's.
+      - name: Let every copy of Moly start the stand-in agent
+        run: |
+          node -e 'const { resolve } = require("node:path"); console.log("MOLY_AGENT_COMMAND=" + JSON.stringify([process.execPath, resolve("update-trial/agent.mjs")]))' >> "$GITHUB_ENV"
+      - run: launchctl setenv MOLY_AGENT_COMMAND "$MOLY_AGENT_COMMAND"
+      - run: node_modules/.bin/playwright test -c update-trial --grep "${{ matrix.tests }}"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-mac-${{ matrix.scenario }}
+          path: trial-shots
+          if-no-files-found: ignore
+          retention-days: 3
+
+  windows:
+    name: Windows · later-look-back
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - run: npm ci --ignore-scripts
+      - name: Download both versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$OLD_RUN" -R "$GITHUB_REPOSITORY" -n windows -D trial-old
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n windows-unsigned -D trial-feed
+          ls -l trial-old trial-feed
+      - name: Use a screen of a common size
+        continue-on-error: true
+        shell: powershell
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - name: Install the old version
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem trial-old/*.exe
+          $run = Start-Process $setup.FullName '/S' -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "The installer ended with $($run.ExitCode)." }
+      - name: Let every copy of Moly start the stand-in agent
+        run: |
+          node -e 'const { resolve } = require("node:path"); console.log("MOLY_AGENT_COMMAND=" + JSON.stringify([process.execPath, resolve("update-trial/agent.mjs")]))' >> "$GITHUB_ENV"
+      - run: node_modules/.bin/playwright test -c update-trial --grep "@later|@look|@back"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trial-windows
+          path: trial-shots
+          if-no-files-found: ignore
+          retention-days: 3
